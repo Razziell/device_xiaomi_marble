@@ -85,6 +85,8 @@ class HintController {
     bool saverLocked() const;
     bool setDisplayUpdateBoostLocked(int32_t durationMs);
     void startWakeBoostLocked();
+    void startRenderingVoteLocked();
+    void cancelRenderingVoteLocked();
     bool wantedLocked(const std::string& name) const;
     bool reconcilePerfLocked();
     void expirePerfLocked();
@@ -108,6 +110,11 @@ class HintController {
     std::set<std::string> mApplied;
     bool mInteractiveKnown = false;
     std::chrono::steady_clock::time_point mInteractionDeadline{};
+    // Separate from mInteractionDeadline, which also includes wake boosts.
+    std::optional<std::chrono::steady_clock::time_point> mRenderingInput;
+    bool mRenderingMayBeActive = false;
+    uint64_t mRenderingEnqueued = 0;
+    uint64_t mRenderingFailures = 0;
     uint64_t mInteractionEnqueued = 0;
     uint64_t mInteractionCoalesced = 0;
     uint64_t mWakeBoosts = 0;

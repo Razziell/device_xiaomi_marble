@@ -330,6 +330,176 @@ size_t indexOf(const std::vector<std::string>& log, const std::string& entry) {
     return static_cast<size_t>(std::find(log.begin(), log.end(), entry) - log.begin());
 }
 
+constexpr auto kRendering = "INTERACTION_RENDERING";
+
+TEST(InteractionRendering, PrivateFiniteVoteOnlyOnFirstLiveEdge) {
+    Backend backend;
+    HintController controller(backend);
+    EXPECT_FALSE(controller.supportsMode(kRendering));
+    EXPECT_FALSE(controller.supportsBoost(kRendering));
+    ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+    ASSERT_TRUE(controller.setBoost("INTERACTION", 0));
+    ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+    EXPECT_EQ(backend.starts[kRendering], 1u);
+    EXPECT_GT(backend.lastDuration[kRendering], 0ms);
+    EXPECT_LE(backend.lastDuration[kRendering], 640ms);
+    EXPECT_EQ(backend.lastDuration["INTERACTION"], 300ms);
+    ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+    ASSERT_TRUE(controller.setMode("LAUNCH", true));
+    ASSERT_TRUE(controller.setMode("LAUNCH", false));
+    EXPECT_TRUE(backend.active.contains(kRendering));
+    ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", false));
+    EXPECT_FALSE(backend.active.contains(kRendering));
+    EXPECT_TRUE(backend.active.contains("INTERACTION"));
+    ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+    EXPECT_EQ(backend.starts[kRendering], 1u);
+}
+
+TEST(InteractionRendering, NoVoteOnWakeUnknownLongOrAlreadyRendering) {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        Backend backend;
+        HintController controller(backend, kExtras);
+        if (scenario == 0) {
+            ASSERT_TRUE(controller.setMode("INTERACTIVE", false));
+        }
+        if (scenario != 1) {
+            ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+        }
+        if (scenario == 3) {
+            ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        }
+        if (scenario != 0) {
+            ASSERT_TRUE(controller.setBoost("INTERACTION", scenario == 2 ? 301 : 0));
+        }
+        if (scenario == 4) {
+            ASSERT_TRUE(controller.setBoost("INTERACTION", -1));
+        }
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", false));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        EXPECT_EQ(backend.starts[kRendering], 0u) << scenario;
+    }
+}
+
+TEST(InteractionRendering, CancellationAndMaskingNeverReplayTheVote) {
+    for (const std::string mode : {"LOW_POWER", "Flipendo", "SUSTAINED_PERFORMANCE",
+                                   "INTERACTIVE", "INTERACTION"}) {
+        for (bool started : {false, true}) {
+            Backend backend;
+            HintController controller(backend);
+            ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+            ASSERT_TRUE(controller.setBoost("INTERACTION", 0));
+            if (started) {
+                ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+            }
+            if (mode == "INTERACTION") {
+                ASSERT_TRUE(controller.setBoost(mode, -1));
+            } else {
+                ASSERT_TRUE(controller.setMode(mode, mode != "INTERACTIVE"));
+                ASSERT_TRUE(controller.setMode(mode, mode == "INTERACTIVE"));
+            }
+            ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+            EXPECT_FALSE(backend.active.contains(kRendering)) << mode;
+            EXPECT_EQ(backend.starts[kRendering], started ? 1u : 0u) << mode;
+        }
+    }
+}
+
+TEST(InteractionRendering, RetryFailedEndWithoutAnotherModeCall) {
+    Backend backend;
+    {
+        HintController controller(backend);
+        ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+        ASSERT_TRUE(controller.setBoost("INTERACTION", 0));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        backend.rejectEnd = true;
+        EXPECT_FALSE(controller.setBoost("INTERACTION", -1));
+        backend.rejectEnd = false;
+        ASSERT_TRUE(waitForRetryCompletion(controller));
+    }
+    EXPECT_FALSE(backend.active.contains(kRendering));
+}
+
+TEST(InteractionRendering, WindowIsInclusiveAndDeadlineIsAnchoredToInput) {
+    const auto input = Clock::time_point{} + 1s;
+    EXPECT_EQ(renderingTimeLeft(input, input - 1ns), 0ms);
+    EXPECT_EQ(renderingTimeLeft(input, input), 640ms);
+    EXPECT_EQ(renderingTimeLeft(input, input + 60ms), 580ms);
+    EXPECT_EQ(renderingTimeLeft(input, input + 125ms), 515ms);
+    EXPECT_EQ(renderingTimeLeft(input, input + 125ms + 1ns), 0ms);
+    EXPECT_EQ(renderingTimeLeft(input, input + 640ms), 0ms);
+}
+
+TEST(InteractionRendering, MissingOrRejectedHintDoesNotBreakOrReplayRendering) {
+    struct OptionalBackend : Backend {
+        bool available = false;
+        bool supports(const std::string& name) const override {
+            return name != kRendering || available;
+        }
+        bool startFor(const std::string& name, std::chrono::milliseconds duration) override {
+            if (name != kRendering) return Backend::startFor(name, duration);
+            ++starts[name];
+            return false;
+        }
+    };
+    for (bool available : {false, true}) {
+        OptionalBackend backend;
+        backend.available = available;
+        HintController controller(backend);
+        ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+        ASSERT_TRUE(controller.setBoost("INTERACTION", 0));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        EXPECT_TRUE(backend.active.contains("EXPENSIVE_RENDERING"));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", false));
+        EXPECT_EQ(backend.starts[kRendering], available ? 1u : 0u);
+        EXPECT_EQ(backend.ends[kRendering], 0u);
+    }
+}
+
+TEST(InteractionRendering, FailedModeStartCannotReplayTransientOnRetry) {
+    struct RetryBackend : Backend {
+        bool start(const std::string& name) override {
+            if (name == "EXPENSIVE_RENDERING" && failOnce) {
+                failOnce = false;
+                return false;
+            }
+            return Backend::start(name);
+        }
+        bool failOnce = true;
+    } backend;
+    {
+        HintController controller(backend);
+        ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+        ASSERT_TRUE(controller.setBoost("INTERACTION", 0));
+        EXPECT_FALSE(controller.setMode("EXPENSIVE_RENDERING", true));
+        ASSERT_TRUE(waitForRetryCompletion(controller));
+    }
+    EXPECT_TRUE(backend.active.contains("EXPENSIVE_RENDERING"));
+    EXPECT_EQ(backend.starts[kRendering], 0u);
+}
+
+TEST(InteractionRendering, RestartRestoresModeButNotVote) {
+    struct Store : RequestedModeStore {
+        std::string value;
+        std::string load() const override { return value; }
+        bool save(const std::string& v) override { value = v; return true; }
+    } store;
+    Backend first;
+    {
+        HintController controller(first, {}, &store);
+        ASSERT_TRUE(controller.setMode("INTERACTIVE", true));
+        ASSERT_TRUE(controller.setBoost("INTERACTION", 0));
+        ASSERT_TRUE(controller.setMode("EXPENSIVE_RENDERING", true));
+        ASSERT_TRUE(first.active.contains(kRendering));
+    }
+    Backend second;
+    HintController controller(second, {}, &store);
+    ASSERT_TRUE(controller.restoreModes());
+    EXPECT_TRUE(second.active.contains("EXPENSIVE_RENDERING"));
+    EXPECT_EQ(second.starts[kRendering], 0u);
+}
+
 TEST(GamePolicy, GameModeIsMaskedBySaverAndScreenOffAndRestored) {
     Backend backend;
     HintController controller(backend);

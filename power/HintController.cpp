@@ -14,6 +14,7 @@
 
 namespace marble::power {
 namespace {
+constexpr auto kRenderingHint = "INTERACTION_RENDERING";
 constexpr std::array<std::string_view, 9> kModes = {
         "INTERACTIVE", "LOW_POWER", "SUSTAINED_PERFORMANCE", "FIXED_PERFORMANCE",
         "EXPENSIVE_RENDERING", "LAUNCH", "Flipendo", "GAME", "GAME_LOADING"};
@@ -191,6 +192,9 @@ bool HintController::setMode(const std::string& name, bool enabled) {
         }
         mInteractiveKnown = true;
     }
+    // Only a live rising edge qualifies, never restoreModes(), unmasking or a retry.
+    const bool renderingEdge = name == "EXPENSIVE_RENDERING" && enabled &&
+                               !mRequested.contains(name);
     if (enabled) mRequested.insert(name);
     else mRequested.erase(name);
     // Save requested intent synchronously, not via asynchronous applied-hint
@@ -210,6 +214,11 @@ bool HintController::setMode(const std::string& name, bool enabled) {
     // enabled earlier already keeps it from starting.
     if (enabled && (name == "LOW_POWER" || name == "Flipendo") &&
         mBackend.supports("GAME_LOADING")) mPendingEnds.insert("GAME_LOADING");
+
+    if (saverLocked() || boostsBlockedLocked() ||
+        (name == "EXPENSIVE_RENDERING" && !enabled)) {
+        cancelRenderingVoteLocked();
+    }
 
     // Remove logical leases once. Reconciliation retries only the backend delta.
     if (boostsBlockedLocked()) {
@@ -232,6 +241,10 @@ bool HintController::setMode(const std::string& name, bool enabled) {
     if (mPerfCancelPending) mPerfCv.notify_all();
     const bool reconciled = reconcileLocked();
     noteModeFailureLocked(reconciled);
+    if (renderingEdge) {
+        if (reconciled && mApplied.contains(name)) startRenderingVoteLocked();
+        mRenderingInput.reset();
+    }
     return reconciled && saved;
 }
 
@@ -243,6 +256,12 @@ bool HintController::setBoost(const std::string& name, int32_t durationMs) {
     if (durationMs < 0) {
         const bool ok = mBackend.end(name);
         if (ok) mInteractionDeadline = {};
+        cancelRenderingVoteLocked();
+        if (mPendingEnds.contains(kRenderingHint)) {
+            const bool reconciled = reconcileLocked();
+            noteModeFailureLocked(reconciled);
+            return ok && reconciled;
+        }
         return ok;
     }
     if (boostsBlockedLocked()) return true;
@@ -261,7 +280,32 @@ bool HintController::setBoost(const std::string& name, int32_t durationMs) {
     mPendingEnds.erase(name);
     ++mInteractionEnqueued;
     mInteractionDeadline = deadline;
+    mRenderingInput.reset();
+    if (duration.count() == mConfig.minMs && mInteractiveKnown && !saverLocked() &&
+        !mRequested.contains("EXPENSIVE_RENDERING")) {
+        mRenderingInput = now;
+    }
     return true;
+}
+
+void HintController::startRenderingVoteLocked() {
+    if (!mRenderingInput || !mBackend.supports(kRenderingHint)) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto remaining = renderingTimeLeft(*mRenderingInput, now);
+    if (remaining.count() <= 0 || now >= mInteractionDeadline ||
+        now + remaining <= mInteractionDeadline) return;
+    // Best effort: a failed optional vote must not fail or replay the mode.
+    if (!mBackend.startFor(kRenderingHint, remaining)) {
+        ++mRenderingFailures;
+        return;
+    }
+    mRenderingMayBeActive = true;
+    ++mRenderingEnqueued;
+}
+
+void HintController::cancelRenderingVoteLocked() {
+    mRenderingInput.reset();
+    if (std::exchange(mRenderingMayBeActive, false)) mPendingEnds.insert(kRenderingHint);
 }
 
 bool HintController::setDisplayUpdateBoostLocked(int32_t durationMs) {
@@ -320,6 +364,8 @@ std::string HintController::dump() const {
     out << "\nInteraction requested remaining ms: " << std::max<int64_t>(0, remaining)
         << "\nInteraction enqueued/coalesced: " << mInteractionEnqueued
         << '/' << mInteractionCoalesced
+        << "\nInteraction rendering enqueued/failed: " << mRenderingEnqueued
+        << '/' << mRenderingFailures
         << "\nWake boost ms/started: " << mConfig.wakeBoostMs << '/' << mWakeBoosts
         << "\nDisplay-update boost enabled/quiet ms: " << mConfig.displayUpdateBoost << '/'
         << mConfig.displayUpdateQuietMs << ", enqueued/not-quiet/other-skipped: "
